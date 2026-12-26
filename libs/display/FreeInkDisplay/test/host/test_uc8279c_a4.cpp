@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
   driver.cleanupGrayscaleBuffers(bus, bw.data());
   for (auto& b : bw) b = static_cast<uint8_t>(~b);
   driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
-  assert(bus.interval == 0xd7 && bus.lutBytes == 49);
+  assert(bus.interval == 0xd7 && bus.lutBytes == 49 && bus.lut24[1] == 0x64);
   // X4's post-AA FAST path drives every target pixel, including old text to white.
   for (size_t i = 0; i < bytes; ++i) {
     const auto physical = (551 - i / 96) * 96 + i % 96;
@@ -83,11 +83,41 @@ int main(int argc, char** argv) {
   driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
   assert(bus.interval == 0x97 && bus.lutBytes == 49);
 
-  // Menu moves do not acquire an independent periodic-full cadence.
+  // A static black tile beside a changing one should not get a pulse per keystroke.
+  bw[0] = 0x00;
+  bw[1] = 0xff;
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Full, false);
   for (int move = 0; move < 20; ++move) {
+    bw[1] ^= 0xff;
+    const auto before = bus.refreshes;
     driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
-    assert(bus.interval == 0xd7 && bus.lutBytes == 49 && "menu FAST request was promoted to FULL");
+    assert(bus.refreshes == before + 1 && bus.interval == 0xd7 && bus.lutBytes == 49);
+    assert(bus.lut24[1] == (move % 10 == 9 ? 0x64 : 0x24) && "small changes hold black, and every tenth re-drives it");
+    assert(bus.lut23[1] == 0x64 && "new black must still receive the full pulse");
+    assert(bus.oldPlane == bus.newPlane);
   }
+  // A new screen re-drives held black, so old shapes do not show through gray.
+  // The limit is 1/16 of the pixels: bytes / 2.
+  for (size_t i = 100; i < 100 + bytes / 16; ++i) bw[i] ^= 0xff;
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
+  assert(bus.lut24 == bus.lut21 && "a change at the limit still holds black");
+  for (size_t i = 100; i < 100 + bytes / 16; ++i) bw[i] ^= 0xff;
+  bw[1] ^= 0x01;
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
+  assert(bus.interval == 0xd7 && bus.lut24[1] == 0x64 && "a new screen must re-drive black");
+  const auto repaints = bus.refreshes;
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
+  assert(bus.refreshes == repaints + 1 && bus.lut24[1] == 0x64 && "same-frame repaint restores contrast");
+  driver.setReaderRefresh(true);
+  bw[1] ^= 0xff;
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
+  assert(bus.lut24[1] == 0x64 && "book turns must still re-drive black");
+  driver.setReaderRefresh(false);
+  driver.setBackgroundHint(true);
+  bw[1] ^= 0xff;
+  driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
+  assert(bus.lut24[1] == 0x48 && "inverted frames keep the short black drive");
+  driver.setBackgroundHint(false);
 
   // Each AA page may be followed by a fast B/W base, including after cleanup.
   const std::vector<uint8_t> noDark(bytes, 0x00);
@@ -431,8 +461,7 @@ int main(int argc, char** argv) {
   {
     // Idle is POWER_OFF only, not deep sleep: registers and both RAM planes
     // survive, and each subsequent paint is still a differential FAST refresh.
-    assert(bus.lut24.size() == 49 && bus.lut24[1] == 0x64 &&
-           "FAST must re-drive unchanged black pixels, matching stock");
+    assert(bus.lut24.size() == 49 && bus.lut24[1] == 0x64 && "identical repaint after wake must restore black");
     for (int turn = 0; turn < 3; ++turn) {
       const auto shown = bus.oldPlane, newPlane = bus.newPlane;
       const auto offs = bus.powerOffs, ons = bus.powerOns, sleeps = bus.deepSleeps;
@@ -450,13 +479,18 @@ int main(int argc, char** argv) {
       assert(bus.commands.size() == commandCount + 1 && bus.commands.back() == 0x02 &&
              "idle must send only POWER_OFF, once");
       assert(bus.oldPlane == shown && bus.newPlane == newPlane && "idle must preserve RAM");
-      for (auto& b : bw) b = static_cast<uint8_t>(b ^ 0x0f);
+      const bool newScreen = turn < 2;
+      if (newScreen)
+        for (auto& b : bw) b = static_cast<uint8_t>(b ^ 0x0f);
+      else
+        bw[0] ^= 0x0f;
       const auto before = bus.refreshes;
       driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, false);
       assert(bus.refreshes == before + 1 && bus.interval == 0xd7 && "paint after idle stays one FAST refresh");
       assert(bus.powerOns == ons + 1 && bus.panelSettings == settings &&
              "paint after idle must power on without reinitializing registers");
       assert(bus.oldAtRefresh == shown && "paint after idle must diff against the displayed frame");
+      assert(bus.lut24[1] == (newScreen ? 0x64 : 0x24) && "after idle, only a small change holds black");
     }
     const auto offs = bus.powerOffs, sleeps = bus.deepSleeps;
     fakeMillis() += 500;

@@ -68,7 +68,7 @@ class Uc8279cA4Driver : public PanelDriver {
   void ensurePowerOn(EpdBus& bus);
   void loadFullLut(EpdBus& bus);
   void loadHalfFullLut(EpdBus& bus);
-  void loadFastLut(EpdBus& bus, bool longToBlack = false);
+  void loadFastLut(EpdBus& bus, bool longToBlack, bool holdBlack);
   void loadGrayLut(EpdBus& bus);
   void writeFrame(EpdBus& bus, uint8_t command, const uint8_t* fb, bool invert = false);
   struct Gray3Use {
@@ -103,6 +103,7 @@ class Uc8279cA4Driver : public PanelDriver {
   bool _fullTone = false;       // overlay pages keep both gray levels
   bool _darkBackground = false;  // the facade renders inverted frames
   bool _uiShown = false;        // a B/W paint that was not a book page is on the panel
+  uint8_t _heldRefreshes = 0;   // small UI changes in a row that held black
   bool _redriveAfterGray = false;  // re-drive all target pixels after AA, using the requested waveform
   // begin() seeds DTM1 white, but after a reflash/reset the glass holds the
   // previous UI, so a white-assumed diff leaves it ghosting through the first
@@ -112,6 +113,7 @@ class Uc8279cA4Driver : public PanelDriver {
   // VCOM_DC for every session: the median of the recorded readings
   // (refreshVcom), stock 0x32 until three exist.
   static constexpr uint8_t STOCK_VCOM_DC = 0x32;
+  static constexpr uint8_t HELD_BLACK_REFRESHES = 9;
   uint8_t _vcom = STOCK_VCOM_DC;
   uint8_t* _grayLsb = nullptr;
   uint8_t* _grayMsb = nullptr;
