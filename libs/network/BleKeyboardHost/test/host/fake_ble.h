@@ -92,6 +92,18 @@ void failSecurity(bool fail);
 // The peer returns nothing for a search for one service UUID; listing all services
 // still finds them.
 void failServiceSearchByUuid(bool fail);
+// Next peer resolves its OTA address to this permanent identity address + type during security.
+void setResolvedIdentity(const char* idAddr, uint8_t idType);
+struct SecurityConfig {
+  bool bonding = false;
+  bool mitm = false;
+  bool sc = false;
+  uint8_t iocap = 0xFF;
+  uint8_t initKey = 0;
+  uint8_t respKey = 0;
+  bool passkeySet = false;
+};
+SecurityConfig securityConfig();
 unsigned long clockMs();
 void advanceMillis(uint32_t ms);
 

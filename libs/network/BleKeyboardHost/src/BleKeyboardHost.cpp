@@ -441,12 +441,20 @@ bool stopConnectInFlight() {
   return !g_connecting && clientReleased();
 }
 
+uint8_t normalizeAddrType(uint8_t type) {
+  // Controller resolving list reports resolved addresses as BLE_ADDR_PUBLIC_ID (2)
+  // or BLE_ADDR_RANDOM_ID (3); normalize to BLE_ADDR_PUBLIC (0) / BLE_ADDR_RANDOM (1)
+  // for bond storage, deleteBond(), and ble_gap_connect().
+  return type > 1 ? static_cast<uint8_t>(type & 1) : type;
+}
+
 void doConnect(const char* addrStr, uint8_t type) {
   g_failedAfterLink = false;
   if (!g_client) {
     self().onConnectFailed("BLE client unavailable");
     return;
   }
+  type = normalizeAddrType(type);
   NimBLEDevice::getScan()->stop();
   NimBLEAddress addr(std::string(addrStr), type);
   g_disconnectObserved.store(false);
@@ -499,7 +507,18 @@ void doConnect(const char* addrStr, uint8_t type) {
     self().onConnectFailed("No HID input report");
     return;
   }
-  self().onLinkUp(addrStr, nullptr, type);  // name resolved from scan/bond lists
+  // Persist the peer's permanent Identity Address when IRK exchange resolved an RPA
+  // (e.g. Android phones), while passing addrStr as otaAddr so the scanned friendly
+  // name and pending pairing match survive the RPA -> Identity Address transition.
+  const NimBLEConnInfo info = g_client->getConnInfo();
+  const NimBLEAddress idAddr = info.getIdAddress();
+  std::string resolvedAddrStr = addrStr;
+  uint8_t resolvedType = normalizeAddrType(type);
+  if (!idAddr.isNull()) {
+    resolvedAddrStr = idAddr.toString();
+    resolvedType = normalizeAddrType(idAddr.getType());
+  }
+  self().onLinkUp(resolvedAddrStr.c_str(), nullptr, resolvedType, addrStr);
   // A drop during HID setup ran onLinkDown() before onLinkUp() marked the link up.
   if (g_disconnectObserved.load()) self().onLinkDown();
 }
@@ -623,15 +642,21 @@ bool BleKeyboardHost::begin(const char* hostName) {
   // back to the heap matters for the app (e.g. EPUB inflate windows).
   NimBLEDevice::setMTU(23);
 
-  // Bonding for HID remotes. Default to Just Works because page-turners commonly
-  // have no input/display capability; mandatory MITM makes those devices reject
-  // pairing. Firmware that specifically needs host-display keyboard pairing can
-  // opt in with FREEINK_BLE_HID_REQUIRE_MITM=1.
-  NimBLEDevice::setSecurityAuth(/*bonding=*/true, /*mitm=*/FREEINK_BLE_HID_REQUIRE_MITM, /*sc=*/false);
+  // Bonding for HID remotes with LE Secure Connections (CONFIG_BT_NIMBLE_SM_LEGACY=1
+  // keeps Legacy fallback for older physical remotes) and IRK / Identity Address
+  // distribution so privacy-enabled peers using rotating RPAs (e.g. Android phones)
+  // resolve automatically in the controller resolving list. Default to Just Works
+  // (NO_INPUT_OUTPUT, mitm=0) so pairing needs no PIN; firmware that specifically
+  // requires passkey MITM opts in with FREEINK_BLE_HID_REQUIRE_MITM=1.
+  NimBLEDevice::setSecurityAuth(/*bonding=*/true, /*mitm=*/FREEINK_BLE_HID_REQUIRE_MITM, /*sc=*/true);
+#if FREEINK_BLE_HID_REQUIRE_MITM
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
   NimBLEDevice::setSecurityPasskey(123456);
-  NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC);
-  NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC);
+#else
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+#endif
+  NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+  NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
 
   NimBLEScan* scan = NimBLEDevice::getScan();
   // wantDuplicates = true: DON'T filter duplicates. A device's name/HID often
@@ -767,6 +792,7 @@ bool BleKeyboardHost::end(uint32_t timeoutMs) {
   portEXIT_CRITICAL(&g_mux);
   rawRestCount_ = 0;
   connAddr_[0] = '\0';
+  connOtaAddr_[0] = '\0';
   g_teardownPending.store(false);
   return true;
 }
@@ -923,12 +949,19 @@ bool BleKeyboardHost::connect(const char* addr) { return connectInternal(addr, /
 
 bool BleKeyboardHost::armSelectedPeerReconnect(const char* addr) {
   if (!addr || strnlen(addr, sizeof(g_selectedAddr)) != sizeof(g_selectedAddr) - 1) return false;
-  if (!begun_ || !g_connTask || connected_ || g_connecting) return false;
+  if (!begun_ || !g_connTask) return false;
   bool bonded = false;
   for (uint8_t i = 0; i < bondCount_; ++i) {
     if (strncmp(bonds_[i].addr, addr, sizeof(bonds_[i].addr)) == 0) bonded = true;
   }
   if (!bonded) return false;
+  // Refuse to arm for a different peer while already linked or dialling another peer.
+  portENTER_CRITICAL(&g_mux);
+  const bool linkedOther = connected_ && strncmp(connAddr_, addr, sizeof(connAddr_)) != 0;
+  const bool diallingOther = g_connecting && strncmp(g_targetAddr, addr, sizeof(g_targetAddr)) != 0;
+  const bool otherPlan = g_selectedAddr[0] != '\0' && strncmp(g_selectedAddr, addr, sizeof(g_selectedAddr)) != 0;
+  portEXIT_CRITICAL(&g_mux);
+  if (linkedOther || diallingOther || otherPlan) return false;
   // The bonded pick's own scan does not refuse the plan: it gives way. The app's scan does.
   portENTER_CRITICAL(&g_mux);
   const bool bondedScan = g_bondedArmed;
@@ -937,16 +970,18 @@ bool BleKeyboardHost::armSelectedPeerReconnect(const char* addr) {
   if (bondedScan) stopScan();
   if (scanning_) return false;
   portENTER_CRITICAL(&g_mux);
-  const bool armed = g_selectedAddr[0] == '\0';
-  if (armed) {
-    cancelBondedLocked();
-    memcpy(g_selectedAddr, addr, sizeof(g_selectedAddr));
-    g_selectedAttemptsLeft = kSelectedReconnectAttempts;
-    g_selectedStartedMs = millis();
+  // Allow re-arming the same peer (e.g. Home -> Reader transition) to refresh the
+  // attempt budget and window, and record the selected peer even when already linked
+  // or mid-connect so any subsequent drop starts a fresh bounded plan.
+  cancelBondedLocked();
+  memcpy(g_selectedAddr, addr, sizeof(g_selectedAddr));
+  g_selectedAttemptsLeft = kSelectedReconnectAttempts;
+  g_selectedStartedMs = millis();
+  if (!connected_ && !g_connecting) {
     g_lastReconnectMs = g_selectedStartedMs - kReconnectBackoffMs;  // the first poll tries at once
   }
   portEXIT_CRITICAL(&g_mux);
-  return armed;
+  return true;
 }
 
 bool BleKeyboardHost::armBondedReconnect(const PickPolicy policy, const char* priorityAddr) {
@@ -1390,7 +1425,7 @@ void BleKeyboardHost::onScanResultIngest(const char* addr, const char* name, int
           g_pickPolicy == PickPolicy::Priority && strncmp(g_priorityAddr, addr, sizeof(g_priorityAddr)) == 0;
       if (!g_candidateAddr[0] || (priority && !g_candidateReady)) {
         memcpy(g_candidateAddr, bonds_[i].addr, sizeof(g_candidateAddr));
-        g_candidateType = type;
+        g_candidateType = normalizeAddrType(type);
         g_candidateFirstMs = millis();
         g_candidateReady = g_pickPolicy == PickPolicy::First || priority;
       }
@@ -1463,7 +1498,7 @@ void BleKeyboardHost::onScanResultIngest(const char* addr, const char* name, int
   strncpy(d.name, name && name[0] ? name : addr, sizeof(d.name) - 1);
   d.name[sizeof(d.name) - 1] = '\0';
   d.rssi = rssi;
-  d.addrType = type;
+  d.addrType = normalizeAddrType(type);
   d.hasName = realName;
   d.hid = hid;
   d.connectable = connectable;
@@ -1474,21 +1509,31 @@ void BleKeyboardHost::onScanResultIngest(const char* addr, const char* name, int
   portEXIT_CRITICAL(&g_mux);
 }
 
-void BleKeyboardHost::onLinkUp(const char* addr, const char* name, uint8_t type) {
+void BleKeyboardHost::onLinkUp(const char* addr, const char* name, uint8_t type, const char* otaAddr) {
+  type = normalizeAddrType(type);
+  const char* lookupOta = (otaAddr && otaAddr[0]) ? otaAddr : addr;
   // Resolve a friendly name from the scan or bond lists if the caller has none.
-  const char* resolved = (name && name[0] && (!addr || strcmp(name, addr) != 0)) ? name : nullptr;
-  if (!resolved && addr) {
+  // Check both the resolved identity address and the scanned OTA address so a peer
+  // that resolved from an RPA keeps its advertised name.
+  const char* resolved =
+      (name && name[0] && (!addr || strcmp(name, addr) != 0) && (!lookupOta || strcmp(name, lookupOta) != 0)) ? name
+                                                                                                               : nullptr;
+  if (!resolved) {
     for (uint8_t i = 0; i < deviceCount_; ++i) {
-      if (strncmp(devices_[i].addr, addr, sizeof(devices_[i].addr)) == 0 && devices_[i].hasName &&
-          devices_[i].name[0] && strcmp(devices_[i].name, addr) != 0) {
+      const bool matchId = addr && strncmp(devices_[i].addr, addr, sizeof(devices_[i].addr)) == 0;
+      const bool matchOta = lookupOta && strncmp(devices_[i].addr, lookupOta, sizeof(devices_[i].addr)) == 0;
+      if ((matchId || matchOta) && devices_[i].hasName && devices_[i].name[0] &&
+          strcmp(devices_[i].name, devices_[i].addr) != 0) {
         resolved = devices_[i].name;
         break;
       }
     }
   }
-  if (!resolved && addr) {
+  if (!resolved) {
     for (uint8_t i = 0; i < bondCount_; ++i) {
-      if (strncmp(bonds_[i].addr, addr, sizeof(bonds_[i].addr)) == 0 && bonds_[i].name[0]) {
+      const bool matchId = addr && strncmp(bonds_[i].addr, addr, sizeof(bonds_[i].addr)) == 0;
+      const bool matchOta = lookupOta && strncmp(bonds_[i].addr, lookupOta, sizeof(bonds_[i].addr)) == 0;
+      if ((matchId || matchOta) && bonds_[i].name[0]) {
         resolved = bonds_[i].name;
         break;
       }
@@ -1499,6 +1544,11 @@ void BleKeyboardHost::onLinkUp(const char* addr, const char* name, uint8_t type)
     strncpy(connAddr_, addr, sizeof(connAddr_) - 1);
     connAddr_[sizeof(connAddr_) - 1] = '\0';
   }
+  connOtaAddr_[0] = '\0';
+  if (lookupOta) {
+    strncpy(connOtaAddr_, lookupOta, sizeof(connOtaAddr_) - 1);
+    connOtaAddr_[sizeof(connOtaAddr_) - 1] = '\0';
+  }
   connName_[0] = '\0';
   if (resolved) {
     strncpy(connName_, resolved, sizeof(connName_) - 1);
@@ -1508,32 +1558,63 @@ void BleKeyboardHost::onLinkUp(const char* addr, const char* name, uint8_t type)
     connName_[sizeof(connName_) - 1] = '\0';
   }
 
-  // Persist the pairing if new.
+  // Persist the pairing if new (keyed by permanent identity address when resolved).
   if (addr) {
     bool known = false;
     for (uint8_t i = 0; i < bondCount_; ++i) {
       if (strncmp(bonds_[i].addr, addr, sizeof(bonds_[i].addr)) == 0) {
+        bool changed = false;
         if (resolved && strcmp(bonds_[i].name, resolved) != 0) {
           strncpy(bonds_[i].name, resolved, sizeof(bonds_[i].name) - 1);
           bonds_[i].name[sizeof(bonds_[i].name) - 1] = '\0';
-          bonds_[i].addrType = type;
-          persistBonds();
+          changed = true;
         }
+        if (bonds_[i].addrType != type) {
+          bonds_[i].addrType = type;
+          changed = true;
+        }
+        if (changed) persistBonds();
         known = true;
         break;
       }
     }
-    if (!known && bondCount_ < kMaxBonds) {
-      PairedHidDevice& b = bonds_[bondCount_++];
-      strncpy(b.addr, addr, sizeof(b.addr) - 1);
-      b.addr[sizeof(b.addr) - 1] = '\0';
-      b.name[0] = '\0';
-      if (resolved) {
-        strncpy(b.name, resolved, sizeof(b.name) - 1);
-        b.name[sizeof(b.name) - 1] = '\0';
+    if (!known) {
+      // If a stale bond slot is no longer present in NimBLE's store (e.g. evicted
+      // when CONFIG_BT_NIMBLE_MAX_BONDS < kMaxBonds), prune it before adding.
+#ifdef CONFIG_BT_NIMBLE_MAX_BONDS
+      constexpr uint8_t kEffectiveMaxBonds =
+          CONFIG_BT_NIMBLE_MAX_BONDS < kMaxBonds ? CONFIG_BT_NIMBLE_MAX_BONDS : kMaxBonds;
+#else
+      constexpr uint8_t kEffectiveMaxBonds = kMaxBonds;
+#endif
+      if (bondCount_ >= kEffectiveMaxBonds) {
+        portENTER_CRITICAL(&g_mux);
+        uint8_t writeIdx = 0;
+        for (uint8_t i = 0; i < bondCount_; ++i) {
+          if (NimBLEDevice::isBonded(NimBLEAddress(std::string(bonds_[i].addr), bonds_[i].addrType))) {
+            if (writeIdx != i) bonds_[writeIdx] = bonds_[i];
+            ++writeIdx;
+          }
+        }
+        bondCount_ = writeIdx;
+        if (bondCount_ >= kEffectiveMaxBonds) {
+          for (uint8_t i = 1; i < bondCount_; ++i) bonds_[i - 1] = bonds_[i];
+          --bondCount_;
+        }
+        portEXIT_CRITICAL(&g_mux);
       }
-      b.addrType = type;
-      persistBonds();
+      if (bondCount_ < kMaxBonds) {
+        PairedHidDevice& b = bonds_[bondCount_++];
+        strncpy(b.addr, addr, sizeof(b.addr) - 1);
+        b.addr[sizeof(b.addr) - 1] = '\0';
+        b.name[0] = '\0';
+        if (resolved) {
+          strncpy(b.name, resolved, sizeof(b.name) - 1);
+          b.name[sizeof(b.name) - 1] = '\0';
+        }
+        b.addrType = type;
+        persistBonds();
+      }
     }
   }
 
@@ -1558,6 +1639,7 @@ void BleKeyboardHost::onLinkDown() {
   connected_ = false;
   connecting_ = false;
   connAddr_[0] = '\0';
+  connOtaAddr_[0] = '\0';
   heldUsage_ = 0;
   // No button is held across a link drop, and the next remote may rest on other bytes.
   rawCode_ = 0;
@@ -1688,7 +1770,7 @@ bool BleKeyboardHost::popKey(KeyEvent&) { return false; }
 bool BleKeyboardHost::popRawButton(RawButtonEvent&) { return false; }
 void BleKeyboardHost::onScanResultIngest(const char*, const char*, int, uint8_t, bool, bool) {}
 void BleKeyboardHost::onReportIngest(const uint8_t*, size_t) {}
-void BleKeyboardHost::onLinkUp(const char*, const char*, uint8_t) {}
+void BleKeyboardHost::onLinkUp(const char*, const char*, uint8_t, const char*) {}
 void BleKeyboardHost::onLinkDown() {}
 void BleKeyboardHost::onConnectFailed(const char*) {}
 bool BleKeyboardHost::takeConnectFailure(char*, size_t) { return false; }
