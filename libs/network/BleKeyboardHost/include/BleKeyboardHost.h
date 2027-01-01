@@ -197,8 +197,12 @@ class BleKeyboardHost {
   const char* connectedName() const { return connName_; }
   // Address of the peer on the live link ("" when none). Settings kept per remote
   // must use this rather than the address the app asked for: auto-reconnect can
-  // bring up another bonded peer.
+  // bring up another bonded peer, and privacy-enabled peers resolve to their
+  // permanent identity address after bonding.
   const char* connectedAddr() const { return connAddr_; }
+  // Over-the-air address used to open the live link ("" when none); equals
+  // connectedAddr() unless the peer resolved from an RPA to its identity address.
+  const char* connectedOtaAddr() const { return connOtaAddr_; }
   bool takeConnectFailure(char* out, size_t outLen);
   bool takePairingPasskey(uint32_t& out);
 
@@ -224,7 +228,7 @@ class BleKeyboardHost {
   // these plain calls. -------------------------------------------------------
   void onScanResultIngest(const char* addr, const char* name, int rssi, uint8_t type, bool hid, bool connectable);
   void onReportIngest(const uint8_t* data, size_t len);
-  void onLinkUp(const char* addr, const char* name, uint8_t type);
+  void onLinkUp(const char* addr, const char* name, uint8_t type, const char* otaAddr = nullptr);
   void onLinkDown();
   void onConnectFailed(const char* reason);
   void onPairingPasskey(uint32_t passkey);
@@ -256,6 +260,7 @@ class BleKeyboardHost {
   volatile uint8_t ringTail_ = 0;  // next read
   char connName_[32] = {0};
   char connAddr_[18] = {0};
+  char connOtaAddr_[18] = {0};
   char connectFailure_[48] = {0};
   volatile uint32_t pairingPasskey_ = 0;
   volatile bool connected_ = false;

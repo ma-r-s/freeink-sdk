@@ -20,7 +20,9 @@
 #define BLE_HS_ETIMEOUT 13
 #define BLE_HS_EREJECT 16
 #define BLE_HS_IO_DISPLAY_ONLY 0
+#define BLE_HS_IO_NO_INPUT_OUTPUT 3
 #define BLE_SM_PAIR_KEY_DIST_ENC 0x01
+#define BLE_SM_PAIR_KEY_DIST_ID 0x02
 
 struct ble_gap_upd_params;
 
@@ -48,6 +50,7 @@ class NimBLEAddress {
   NimBLEAddress(const std::string& addr, uint8_t type) : addr_(addr), type_(type) {}
   const std::string& toString() const { return addr_; }
   uint8_t getType() const { return type_; }
+  bool isNull() const { return addr_.empty(); }
 
  private:
   std::string addr_;
@@ -113,7 +116,15 @@ class NimBLERemoteService {
   friend struct fakeble::FakeState;
 };
 
-struct NimBLEConnInfo {};
+class NimBLEConnInfo {
+ public:
+  NimBLEConnInfo() = default;
+  explicit NimBLEConnInfo(const NimBLEAddress& idAddr) : idAddr_(idAddr) {}
+  NimBLEAddress getIdAddress() const { return idAddr_; }
+
+ private:
+  NimBLEAddress idAddr_;
+};
 
 class NimBLEClientCallbacks;
 
@@ -125,6 +136,7 @@ class NimBLEClient {
   bool secureConnection();
   bool cancelConnect();
   int getLastError() const;
+  NimBLEConnInfo getConnInfo() const;
   NimBLERemoteService* getService(const NimBLEUUID& uuid);
   const std::vector<NimBLERemoteService*>& getServices(bool refresh = false);
   void setConnectTimeout(uint32_t timeoutMs);
@@ -218,5 +230,6 @@ class NimBLEDevice {
   static NimBLEClient* createClient();
   static bool deleteClient(NimBLEClient* client);
   static NimBLEClient* getDisconnectedClient();
+  static bool isBonded(const NimBLEAddress& address);
   static bool deleteBond(const NimBLEAddress& address);
 };

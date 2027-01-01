@@ -522,12 +522,57 @@ void testArmIsRefusedWhenItCannotApply() {
   CHECK(host().isScanning());
   host().stopScan();
   CHECK(host().armSelectedPeerReconnect(kSecondRemote));
-  CHECK(!host().armSelectedPeerReconnect(kSecondRemote));  // one plan at a time
+  CHECK(!host().armSelectedPeerReconnect(kRemote));  // one plan at a time for a different peer
+
+  // Re-arming the SAME peer refreshes its attempt budget (e.g. Home -> Reader).
+  for (int i = 0; i < 6; ++i) {
+    fakeble::advanceMillis(4000);
+    pollOnce();
+  }
+  CHECK(attemptsAt(kSecondRemote) == 6);
+  CHECK(host().armSelectedPeerReconnect(kSecondRemote));
+  pollOnce();
+  CHECK(attemptsAt(kSecondRemote) == 7);
 
   fakeble::failConnects(false);
   CHECK(fakeble::connectTo(kRemote));
-  CHECK(!host().armSelectedPeerReconnect(kSecondRemote));
+  CHECK(!host().armSelectedPeerReconnect(kSecondRemote));  // different peer while linked
+  CHECK(host().armSelectedPeerReconnect(kRemote));         // same peer while linked records plan for drop recovery
   CHECK(host().isConnected());
+}
+
+void testSecurityConfigUsesJustWorksScAndIrk() {
+  fakeble::resetWorld();
+  CHECK(fakeble::beginHost());
+  const fakeble::SecurityConfig cfg = fakeble::securityConfig();
+  CHECK(cfg.bonding);
+  CHECK(!cfg.mitm);
+  CHECK(cfg.sc);
+  CHECK(cfg.iocap == BLE_HS_IO_NO_INPUT_OUTPUT);
+  CHECK(!cfg.passkeySet);
+  CHECK(cfg.initKey == (BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID));
+  CHECK(cfg.respKey == (BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID));
+}
+
+void testRpaResolvesToPermanentIdentityAddress() {
+  fakeble::resetWorld();
+  serveRemote(kKeyboardMap, sizeof kKeyboardMap);
+  CHECK(fakeble::beginHost());
+  constexpr const char* kRpa = "5A:3C:11:22:33:44";
+  constexpr const char* kIdAddr = "DC:E5:5B:12:34:56";
+  host().startScan(5000);
+  fakeble::advertise(kRpa, "Pixel 7a");
+  host().stopScan();
+  // Controller reports BLE_ADDR_PUBLIC_ID (2); BleKeyboardHost normalizes to BLE_ADDR_PUBLIC (0).
+  fakeble::setResolvedIdentity(kIdAddr, 2);
+  CHECK(fakeble::connectTo(kRpa));
+  CHECK(std::strcmp(host().connectedAddr(), kIdAddr) == 0);
+  CHECK(std::strcmp(host().connectedOtaAddr(), kRpa) == 0);
+  CHECK(std::strcmp(host().connectedName(), "Pixel 7a") == 0);
+  CHECK(host().pairedCount() == 1);
+  CHECK(std::strcmp(host().paired(0).addr, kIdAddr) == 0);
+  CHECK(std::strcmp(host().paired(0).name, "Pixel 7a") == 0);
+  CHECK(host().paired(0).addrType == 0);
 }
 
 void testConnectAndDisconnectCancelThePlan() {
@@ -1194,6 +1239,8 @@ int main() {
   testSelectedPeerIsTheOnlyOneRetriedSixTimes();
   testSelectedPlanStartsNothingAfterItsWindow();
   testArmIsRefusedWhenItCannotApply();
+  testSecurityConfigUsesJustWorksScAndIrk();
+  testRpaResolvesToPermanentIdentityAddress();
   testConnectAndDisconnectCancelThePlan();
   testSelectedPeerThatDropsGetsAFreshPlan();
   testBondedPickTakesTheRemoteSwitchedOn();
